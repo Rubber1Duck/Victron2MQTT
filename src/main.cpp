@@ -342,16 +342,48 @@ static bool parseSOCAdjustment(String payload, int32_t &adjustmentHundredths)
   return true;
 }
 
+static bool parseHexUint16(String payload, uint16_t &value)
+{
+  payload.trim();
+  payload.toUpperCase();
+  if (payload.startsWith("0X"))
+    payload.remove(0, 2);
+  if (payload.length() < 1 || payload.length() > 4)
+    return false;
+
+  uint32_t parsed = 0;
+  for (size_t i = 0; i < payload.length(); i++)
+  {
+    const char c = payload.charAt(i);
+    uint32_t digit;
+    if (c >= '0' && c <= '9')
+      digit = c - '0';
+    else if (c >= 'A' && c <= 'F')
+      digit = c - 'A' + 10;
+    else
+      return false;
+    parsed = (parsed << 4) | digit;
+  }
+
+  value = (uint16_t)parsed;
+  return true;
+}
+
 enum class SmartShuntReadOperation : uint8_t
 {
   Idle,
   RelativeSOC,
-  BatteryCapacity
+  BatteryCapacity,
+  RawHex
 };
 
 static SmartShuntReadOperation activeSmartShuntRead = SmartShuntReadOperation::Idle;
 static int32_t pendingSOCAdjustmentHundredths = 0;
 static uint32_t smartShuntReadStartedMs = 0;
+static uint16_t pendingRawHexAddress = 0;
+static uint16_t pendingRawHexValue = 0;
+static bool pendingRawHexWrite = false;
+static String rawHexStatus = "Bereit.";
 static bool batteryCapacityAttemptedThisBoot = false;
 static bool batteryCapacityPublishedThisBoot = false;
 static uint32_t lastBatteryCapacityAttemptMs = 0;
@@ -408,6 +440,53 @@ static void sendSOCToSmartShunt(uint16_t socHundredths)
            (unsigned)(socHundredths % 100));
 }
 
+static bool startRawHexOperation(uint16_t address, bool writeOperation, uint16_t value)
+{
+  if (!isSmartShuntConnected())
+  {
+    rawHexStatus = "FEHLER: Kein verbundener SmartShunt.";
+    return false;
+  }
+  if (activeSmartShuntRead != SmartShuntReadOperation::Idle)
+  {
+    rawHexStatus = "FEHLER: Eine andere HEX-Operation läuft noch.";
+    return false;
+  }
+
+  pendingRawHexAddress = address;
+  pendingRawHexValue = value;
+  pendingRawHexWrite = writeOperation;
+  smartShuntReadStartedMs = millis();
+  activeSmartShuntRead = SmartShuntReadOperation::RawHex;
+
+  const uint8_t addressLow = (uint8_t)(address & 0xFF);
+  const uint8_t addressHigh = (uint8_t)(address >> 8);
+  if (writeOperation)
+  {
+    const uint8_t data[] = {
+        addressLow,
+        addressHigh,
+        0x00,
+        (uint8_t)(value & 0xFF),
+        (uint8_t)(value >> 8)};
+    sendVeHexCommand(0x08, data, sizeof(data));
+    rawHexStatus = "Warten auf Antwort von SET 0x";
+    char addressText[12];
+    snprintf(addressText, sizeof(addressText), "%04X", address);
+    rawHexStatus += addressText;
+  }
+  else
+  {
+    const uint8_t data[] = {addressLow, addressHigh, 0x00};
+    sendVeHexCommand(0x07, data, sizeof(data));
+    rawHexStatus = "Warten auf Antwort von GET 0x";
+    char addressText[12];
+    snprintf(addressText, sizeof(addressText), "%04X", address);
+    rawHexStatus += addressText;
+  }
+  return true;
+}
+
 static bool parseHexByte(const char *frame, size_t length, size_t offset, uint8_t &value)
 {
   if (offset + 2 > length)
@@ -435,6 +514,96 @@ static bool parseHexByte(const char *frame, size_t length, size_t offset, uint8_
 
 static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
 {
+  if (activeSmartShuntRead == SmartShuntReadOperation::RawHex)
+  {
+    if (length < 8 || frame[0] != ':' || (frame[1] != '7' && frame[1] != '8'))
+      return;
+
+    uint8_t addressLow;
+    uint8_t addressHigh;
+    uint8_t flags;
+    if (!parseHexByte(frame, length, 2, addressLow) ||
+        !parseHexByte(frame, length, 4, addressHigh) ||
+        !parseHexByte(frame, length, 6, flags))
+      return;
+
+    const uint16_t responseAddress = (uint16_t)(addressLow | ((uint16_t)addressHigh << 8));
+    if (responseAddress != pendingRawHexAddress)
+      return;
+
+    uint8_t command = (uint8_t)(frame[1] - '0');
+    if ((pendingRawHexWrite && command != 0x08) ||
+        (!pendingRawHexWrite && command != 0x07))
+      return;
+
+    if (length < 10)
+      return;
+
+    uint8_t receivedChecksum;
+    if (!parseHexByte(frame, length, length - 2, receivedChecksum))
+      return;
+
+    uint8_t expectedChecksum = (uint8_t)(0x55 - command - addressLow - addressHigh - flags);
+    for (size_t offset = 8; offset + 2 <= length - 2; offset += 2)
+    {
+      uint8_t payloadByte;
+      if (!parseHexByte(frame, length, offset, payloadByte))
+        return;
+      expectedChecksum -= payloadByte;
+    }
+
+    if (receivedChecksum != expectedChecksum)
+    {
+      rawHexStatus = "FEHLER: Ungültige HEX-Prüfsumme.";
+      activeSmartShuntRead = SmartShuntReadOperation::Idle;
+      return;
+    }
+
+    if (flags != 0)
+    {
+      char status[80];
+      snprintf(status, sizeof(status), "FEHLER: SmartShunt meldet Flags 0x%02X.", flags);
+      rawHexStatus = status;
+      activeSmartShuntRead = SmartShuntReadOperation::Idle;
+      return;
+    }
+
+    if (!pendingRawHexWrite)
+    {
+      if (length < 14)
+      {
+        rawHexStatus = "FEHLER: Unvollständige Leseantwort.";
+        activeSmartShuntRead = SmartShuntReadOperation::Idle;
+        return;
+      }
+
+      uint8_t valueLow;
+      uint8_t valueHigh;
+      if (!parseHexByte(frame, length, 8, valueLow) ||
+          !parseHexByte(frame, length, 10, valueHigh))
+      {
+        rawHexStatus = "FEHLER: Ungültiger Wert in der Leseantwort.";
+        activeSmartShuntRead = SmartShuntReadOperation::Idle;
+        return;
+      }
+
+      const uint16_t value = (uint16_t)(valueLow | ((uint16_t)valueHigh << 8));
+      char status[96];
+      snprintf(status, sizeof(status), "OK: Adresse 0x%04X gelesen: 0x%04X (%u).",
+               pendingRawHexAddress, value, (unsigned)value);
+      rawHexStatus = status;
+    }
+    else
+    {
+      char status[96];
+      snprintf(status, sizeof(status), "OK: Adresse 0x%04X auf 0x%04X (%u) gesetzt.",
+               pendingRawHexAddress, pendingRawHexValue, (unsigned)pendingRawHexValue);
+      rawHexStatus = status;
+    }
+    activeSmartShuntRead = SmartShuntReadOperation::Idle;
+    return;
+  }
+
   if (activeSmartShuntRead == SmartShuntReadOperation::Idle || length < 8 ||
       frame[0] != ':' || frame[1] != '7')
     return;
@@ -591,7 +760,9 @@ static void checkSmartShuntReadTimeout()
   if (activeSmartShuntRead != SmartShuntReadOperation::Idle &&
       millis() - smartShuntReadStartedMs >= SMARTSHUNT_READ_TIMEOUT_MS)
   {
-    if (activeSmartShuntRead == SmartShuntReadOperation::RelativeSOC)
+    if (activeSmartShuntRead == SmartShuntReadOperation::RawHex)
+      rawHexStatus = "FEHLER: Zeitüberschreitung beim Warten auf die HEX-Antwort.";
+    else if (activeSmartShuntRead == SmartShuntReadOperation::RelativeSOC)
       writeLog("[MQTT] SetSOCRELATIV timed out waiting for SmartShunt SOC HEX response");
     else
       writeLog("[MQTT] Battery_Capacity HEX read timed out");
@@ -1148,6 +1319,69 @@ void setup()
                 AsyncResponseStream *response = request->beginResponseStream("application/json");
                 serializeJson(Json, *response);
                 request->send(response); });
+
+    server.on("/rawhex", HTTP_GET, [](AsyncWebServerRequest *request)
+              {
+      if (!checkAuth(request)) return;
+      AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", HTML_RAW_SET_AND_GET, htmlProcessor);
+      request->send(response); });
+
+    server.on("/api/rawhex/status", HTTP_GET, [](AsyncWebServerRequest *request)
+              {
+      if (!checkAuth(request)) return;
+      request->send(200, "text/plain", rawHexStatus); });
+
+    server.on("/api/rawhex", HTTP_POST, [](AsyncWebServerRequest *request)
+              {
+      if (!checkAuth(request)) return;
+      if (!request->hasParam("action", true) || !request->hasParam("address", true))
+      {
+        request->send(400, "text/plain", "Aktion und Adresse sind erforderlich.");
+        return;
+      }
+
+      const String action = request->getParam("action", true)->value();
+      uint16_t address;
+      if (!parseHexUint16(request->getParam("address", true)->value(), address))
+      {
+        request->send(400, "text/plain", "Ungültige Adresse. Erlaubt sind 1 bis 4 HEX-Ziffern.");
+        return;
+      }
+
+      if (action == "get")
+      {
+        if (!startRawHexOperation(address, false, 0))
+        {
+          request->send(409, "text/plain", rawHexStatus);
+          return;
+        }
+        request->send(200, "text/plain", rawHexStatus);
+        return;
+      }
+
+      if (action == "set")
+      {
+        if (!request->hasParam("value", true))
+        {
+          request->send(400, "text/plain", "Für SET ist ein Wert erforderlich.");
+          return;
+        }
+        uint16_t value;
+        if (!parseHexUint16(request->getParam("value", true)->value(), value))
+        {
+          request->send(400, "text/plain", "Ungültiger Wert. Erlaubt sind 1 bis 4 HEX-Ziffern.");
+          return;
+        }
+        if (!startRawHexOperation(address, true, value))
+        {
+          request->send(409, "text/plain", rawHexStatus);
+          return;
+        }
+        request->send(200, "text/plain", rawHexStatus);
+        return;
+      }
+
+      request->send(400, "text/plain", "Unbekannte Aktion. Erlaubt sind GET und SET."); });
 
     server.on("/reboot", HTTP_GET, [](AsyncWebServerRequest *request)
               {

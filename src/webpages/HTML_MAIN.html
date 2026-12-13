@@ -70,6 +70,7 @@
 </div>
 
 <div class="d-grid gap-2">
+    <a class="btn btn-warning btn-block" id="rawHexLink" href="/rawhex" role="button">RAW_SET_AND_GET</a>
     <a class="btn btn-primary btn-block" href="/settings" role="button">Settings</a>
 </div>
 
@@ -84,6 +85,14 @@ $( document ).ready(function() {
     initWebSocket();
     initButton();
     initSOCForm();
+    var rawHexLink = document.getElementById('rawHexLink');
+    if (rawHexLink) {
+        rawHexLink.addEventListener('click', function(event) {
+            if (!window.confirm('WARNUNG: Diese Seite erlaubt direkte HEX-Zugriffe auf das Gerät. Falsche Adressen oder Werte können das Gerät beschädigen oder beeinträchtigen. Fortfahren?')) {
+                event.preventDefault();
+            }
+        });
+    }
 });
     function initWebSocket() {
         console.log('Trying to open a WebSocket connection...');

@@ -1,0 +1,118 @@
+%pre_head_template%
+<figure class="text-center">
+    <h1>RAW_SET_AND_GET</h1>
+</figure>
+
+<div class="row gx-0 mb-2">
+    <div class="col">
+        <div class="input-group">
+            <button class="btn btn-primary" id="rawGet" type="button">GET</button>
+            <input class="form-control" id="rawAddress" name="address" type="text"
+                placeholder="Adresse, z. B. 0x1000" aria-label="HEX-Adresse" required>
+            <input class="form-control" id="rawValue" name="value" type="text"
+                placeholder="Wert, z. B. 0x0064" aria-label="HEX-Wert">
+            <button class="btn btn-danger" id="rawSet" type="button">SET</button>
+        </div>
+        <div class="form-text" id="rawFeedback" role="status" aria-live="polite">Bereit.</div>
+    </div>
+</div>
+
+<div class="d-grid gap-2">
+    <a class="btn btn-primary" href="/" role="button">Zurück zur Hauptseite</a>
+</div>
+
+<script>
+    var rawPollTimer = null;
+
+    window.addEventListener('DOMContentLoaded', function() {
+        if (!window.confirm('WARNUNG: Direkte HEX-Zugriffe können das Gerät verändern oder beschädigen. Diese Seite nur verwenden, wenn die Adresse und der Wert eindeutig bekannt sind. Fortfahren?')) {
+            window.location.replace('/');
+            return;
+        }
+        document.getElementById('rawGet').addEventListener('click', function() {
+            runRawHex('get');
+        });
+        document.getElementById('rawSet').addEventListener('click', function() {
+            if (!window.confirm('Wirklich einen direkten HEX-Wert schreiben? Die Änderung kann das Gerät beeinträchtigen. Fortfahren?')) {
+                return;
+            }
+            runRawHex('set');
+        });
+    });
+
+    function setRawFeedback(message, isError) {
+        var feedback = document.getElementById('rawFeedback');
+        feedback.className = 'form-text ' + (isError ? 'text-danger' : 'text-success');
+        feedback.textContent = message;
+    }
+
+    function runRawHex(action) {
+        var address = document.getElementById('rawAddress').value.trim();
+        var value = document.getElementById('rawValue').value.trim();
+        if (!/^0*(?:x)?[0-9a-fA-F]{1,4}$/i.test(address)) {
+            setRawFeedback('FEHLER: Ungültige Adresse. Verwenden Sie 1 bis 4 HEX-Ziffern, optional mit 0x.', true);
+            return;
+        }
+        if (action === 'set' && !/^0*(?:x)?[0-9a-fA-F]{1,4}$/i.test(value)) {
+            setRawFeedback('FEHLER: Ungültiger Wert. Verwenden Sie 1 bis 4 HEX-Ziffern, optional mit 0x.', true);
+            return;
+        }
+
+        var getButton = document.getElementById('rawGet');
+        var setButton = document.getElementById('rawSet');
+        getButton.disabled = true;
+        setButton.disabled = true;
+        setRawFeedback(action === 'get' ? 'GET wird ausgeführt …' : 'SET wird ausgeführt …', false);
+
+        var body = new URLSearchParams({
+            action: action,
+            address: address,
+            value: value
+        });
+        fetch('/api/rawhex', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
+            body: body
+        }).then(function(response) {
+            return response.text().then(function(message) {
+                if (!response.ok) throw new Error(message);
+                setRawFeedback(message, false);
+                startRawStatusPolling(getButton, setButton);
+            });
+        }).catch(function(error) {
+            setRawFeedback(error.message || 'FEHLER: HEX-Befehl konnte nicht gesendet werden.', true);
+            getButton.disabled = false;
+            setButton.disabled = false;
+        });
+    }
+
+    function startRawStatusPolling(getButton, setButton) {
+        if (rawPollTimer) window.clearInterval(rawPollTimer);
+        rawPollTimer = window.setInterval(function() {
+            fetch('/api/rawhex/status')
+                .then(function(response) {
+                    return response.text();
+                })
+                .then(function(message) {
+                    var complete = message.indexOf('OK:') === 0 ||
+                                   message.indexOf('FEHLER:') === 0;
+                    setRawFeedback(message, message.indexOf('FEHLER:') === 0);
+                    if (complete) {
+                        window.clearInterval(rawPollTimer);
+                        rawPollTimer = null;
+                        getButton.disabled = false;
+                        setButton.disabled = false;
+                    }
+                })
+                .catch(function() {
+                    setRawFeedback('FEHLER: Status konnte nicht abgefragt werden.', true);
+                    window.clearInterval(rawPollTimer);
+                    rawPollTimer = null;
+                    getButton.disabled = false;
+                    setButton.disabled = false;
+                });
+        }, 300);
+    }
+</script>
+%pre_foot_template%
+<p hidden>Hidden Helper</p>
