@@ -10,7 +10,7 @@
             <input class="form-control" id="rawAddress" name="address" type="text"
                 placeholder="Adresse, z. B. 0x1000" aria-label="HEX-Adresse" required>
             <input class="form-control" id="rawValue" name="value" type="text"
-                placeholder="Wert, z. B. 0x0064" aria-label="HEX-Wert">
+                placeholder="Wert, z. B. 100 oder 0x0064" aria-label="Wert">
             <button class="btn btn-danger" id="rawSet" type="button">SET</button>
         </div>
         <div class="form-text" id="rawFeedback" role="status" aria-live="polite">Bereit.</div>
@@ -49,12 +49,12 @@
     function runRawHex(action) {
         var address = document.getElementById('rawAddress').value.trim();
         var value = document.getElementById('rawValue').value.trim();
-        if (!/^0*(?:x)?[0-9a-fA-F]{1,4}$/i.test(address)) {
-            setRawFeedback('FEHLER: Ungültige Adresse. Verwenden Sie 1 bis 4 HEX-Ziffern, optional mit 0x.', true);
+        if (!/^0x[0-9a-fA-F]{1,4}$/i.test(address) && !/^[0-9a-fA-F]{1,4}$/i.test(address)) {
+            setRawFeedback('FEHLER: Ungültige Adresse. Verwenden Sie nur 1 bis 4 HEX-Ziffern, optional mit 0x.', true);
             return;
         }
-        if (action === 'set' && !/^0*(?:x)?[0-9a-fA-F]{1,4}$/i.test(value)) {
-            setRawFeedback('FEHLER: Ungültiger Wert. Verwenden Sie 1 bis 4 HEX-Ziffern, optional mit 0x.', true);
+        if (action === 'set' && !/^(?:0x[0-9a-fA-F]{1,4}|[0-9]{1,5})$/i.test(value)) {
+            setRawFeedback('FEHLER: Ungültiger Wert. Verwenden Sie Dezimal 0-65535 oder 0x gefolgt von 1 bis 4 HEX-Ziffern.', true);
             return;
         }
 

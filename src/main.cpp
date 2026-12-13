@@ -342,7 +342,49 @@ static bool parseSOCAdjustment(String payload, int32_t &adjustmentHundredths)
   return true;
 }
 
-static bool parseHexUint16(String payload, uint16_t &value)
+static bool parseUint16(String payload, uint16_t &value)
+{
+  payload.trim();
+  payload.toUpperCase();
+  if (payload.length() < 1)
+    return false;
+
+  if (payload.startsWith("0X"))
+  {
+    payload.remove(0, 2);
+    if (payload.length() < 1 || payload.length() > 4)
+      return false;
+
+    uint32_t parsed = 0;
+    for (size_t i = 0; i < payload.length(); i++)
+    {
+      const char c = payload.charAt(i);
+      uint32_t digit;
+      if (c >= '0' && c <= '9')
+        digit = c - '0';
+      else if (c >= 'A' && c <= 'F')
+        digit = c - 'A' + 10;
+      else
+        return false;
+      parsed = (parsed << 4) | digit;
+    }
+    value = (uint16_t)parsed;
+    return true;
+  }
+
+  if (payload.length() > 5)
+    return false;
+
+  char *end = nullptr;
+  const unsigned long parsed = strtoul(payload.c_str(), &end, 10);
+  if (end == payload.c_str() || *end != '\0' || parsed > 65535)
+    return false;
+
+  value = (uint16_t)parsed;
+  return true;
+}
+
+static bool parseHexAddress(String payload, uint16_t &address)
 {
   payload.trim();
   payload.toUpperCase();
@@ -365,7 +407,7 @@ static bool parseHexUint16(String payload, uint16_t &value)
     parsed = (parsed << 4) | digit;
   }
 
-  value = (uint16_t)parsed;
+  address = (uint16_t)parsed;
   return true;
 }
 
@@ -512,6 +554,8 @@ static bool parseHexByte(const char *frame, size_t length, size_t offset, uint8_
   return true;
 }
 
+static void requestBatteryCapacityRead();
+
 static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
 {
   if (activeSmartShuntRead == SmartShuntReadOperation::RawHex)
@@ -595,10 +639,16 @@ static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
     }
     else
     {
-      char status[96];
-      snprintf(status, sizeof(status), "OK: Adresse 0x%04X auf 0x%04X (%u) gesetzt.",
+      char status[160];
+      snprintf(status, sizeof(status), "OK: Adresse 0x%04X auf 0x%04X (%u) gesetzt. Battery_Capacity wird neu gelesen und MQTT aktualisiert.",
                pendingRawHexAddress, pendingRawHexValue, (unsigned)pendingRawHexValue);
       rawHexStatus = status;
+      if (pendingRawHexAddress == 0x1000)
+      {
+        activeSmartShuntRead = SmartShuntReadOperation::Idle;
+        requestBatteryCapacityRead();
+        return;
+      }
     }
     activeSmartShuntRead = SmartShuntReadOperation::Idle;
     return;
@@ -1342,9 +1392,9 @@ void setup()
 
       const String action = request->getParam("action", true)->value();
       uint16_t address;
-      if (!parseHexUint16(request->getParam("address", true)->value(), address))
+      if (!parseHexAddress(request->getParam("address", true)->value(), address))
       {
-        request->send(400, "text/plain", "Ungültige Adresse. Erlaubt sind 1 bis 4 HEX-Ziffern.");
+        request->send(400, "text/plain", "Ungültige Adresse. Nur HEX mit 1 bis 4 Ziffern, optional mit 0x.");
         return;
       }
 
@@ -1367,9 +1417,9 @@ void setup()
           return;
         }
         uint16_t value;
-        if (!parseHexUint16(request->getParam("value", true)->value(), value))
+        if (!parseUint16(request->getParam("value", true)->value(), value))
         {
-          request->send(400, "text/plain", "Ungültiger Wert. Erlaubt sind 1 bis 4 HEX-Ziffern.");
+          request->send(400, "text/plain", "Ungültiger Wert. Dezimal 0-65535 oder HEX mit 0x und 1-4 Ziffern.");
           return;
         }
         if (!startRawHexOperation(address, true, value))

@@ -2,6 +2,8 @@
 
 > Vielen Dank an [softwarecrash](https://github.com/softwarecrash/Victron2MQTT) für die großartige Arbeit am ursprünglichen Projekt, auf dem dieser Fork aufbaut.
 
+> Hinweis: Alle Änderungen an diesem Fork werden mit Hilfe von GitHub Copilot durchgeführt.
+
 Little Program for ESP82XX to get the Victron data to web and MQTT
 
 # Features:
