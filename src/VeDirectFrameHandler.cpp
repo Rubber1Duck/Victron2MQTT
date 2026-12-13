@@ -16,7 +16,6 @@ void VeDirectFrameHandler::rxData(uint8_t inbyte)
 		resetRawFrame();
 		hexFrameLength = 0;
 		hexFrameOverflow = false;
-		hexFrame[hexFrameLength++] = ':';
 	}
 	if (mState != RECORD_HEX)
 	{

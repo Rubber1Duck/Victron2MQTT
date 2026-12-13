@@ -460,7 +460,7 @@ static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
     if (isSOCResponse)
       writeLog("[MQTT] SetSOCRELATIV rejected: SmartShunt HEX read returned flags 0x%02X", flags);
     else
-      writeLog("[MQTT] batterie_capacity HEX read failed: SmartShunt returned flags 0x%02X", flags);
+      writeLog("[MQTT] Battery_Capacity HEX read failed: SmartShunt returned flags 0x%02X", flags);
     return;
   }
 
@@ -482,7 +482,7 @@ static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
     if (isSOCResponse)
       writeLog("[MQTT] SetSOCRELATIV rejected: invalid SmartShunt SOC HEX checksum");
     else
-      writeLog("[MQTT] batterie_capacity HEX read failed: invalid checksum");
+      writeLog("[MQTT] Battery_Capacity HEX read failed: invalid checksum");
     return;
   }
 
@@ -517,27 +517,27 @@ static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
 
   if (value < 1 || value > 9999)
   {
-    writeLog("[MQTT] batterie_capacity HEX read failed: value out of range");
+    writeLog("[MQTT] Battery_Capacity HEX read failed: value out of range");
     return;
   }
 
   if (!mqttclient.connected())
   {
-    writeLog("[MQTT] batterie_capacity read succeeded but MQTT is disconnected");
+    writeLog("[MQTT] Battery_Capacity read succeeded but MQTT is disconnected");
     return;
   }
 
-  const String capacityTopic = buildTopicPath(topic, "batterie_capacity");
+  const String capacityTopic = buildTopicPath(topic, "Battery_Capacity");
   const String capacityPayload = String(value);
   if (!mqttclient.publish(capacityTopic.c_str(), capacityPayload.c_str(), true))
   {
-    writeLog("[MQTT] failed to publish retained batterie_capacity");
+    writeLog("[MQTT] failed to publish retained Battery_Capacity");
     return;
   }
 
   batteryCapacityPublishedThisBoot = true;
   lastBatteryCapacityPublishMs = millis();
-  writeLog("[MQTT] retained batterie_capacity published: %u Ah", (unsigned)value);
+  writeLog("[MQTT] retained Battery_Capacity published: %u Ah", (unsigned)value);
 }
 
 static void requestRelativeSOCAdjustment(int32_t adjustmentHundredths)
@@ -568,7 +568,7 @@ static void requestBatteryCapacityRead()
   batteryCapacityAttemptedThisBoot = true;
   lastBatteryCapacityAttemptMs = smartShuntReadStartedMs;
   sendVeHexCommand(0x07, readCapacityRequest, sizeof(readCapacityRequest));
-  writeLog("[MQTT] batterie_capacity HEX read request sent");
+  writeLog("[MQTT] Battery_Capacity HEX read request sent");
 }
 
 static void updateBatteryCapacityReadSchedule()
@@ -594,7 +594,7 @@ static void checkSmartShuntReadTimeout()
     if (activeSmartShuntRead == SmartShuntReadOperation::RelativeSOC)
       writeLog("[MQTT] SetSOCRELATIV timed out waiting for SmartShunt SOC HEX response");
     else
-      writeLog("[MQTT] batterie_capacity HEX read timed out");
+      writeLog("[MQTT] Battery_Capacity HEX read timed out");
     activeSmartShuntRead = SmartShuntReadOperation::Idle;
   }
 }
