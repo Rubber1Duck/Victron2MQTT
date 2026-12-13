@@ -426,6 +426,8 @@ static uint16_t pendingRawHexAddress = 0;
 static uint16_t pendingRawHexValue = 0;
 static bool pendingRawHexWrite = false;
 static String rawHexStatus = "Bereit.";
+static bool pendingBatteryCapacityRefresh = false;
+static uint32_t pendingBatteryCapacityRefreshMs = 0;
 static bool batteryCapacityAttemptedThisBoot = false;
 static bool batteryCapacityPublishedThisBoot = false;
 static uint32_t lastBatteryCapacityAttemptMs = 0;
@@ -646,7 +648,8 @@ static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
       if (pendingRawHexAddress == 0x1000)
       {
         activeSmartShuntRead = SmartShuntReadOperation::Idle;
-        requestBatteryCapacityRead();
+        pendingBatteryCapacityRefresh = true;
+        pendingBatteryCapacityRefreshMs = millis();
         return;
       }
     }
@@ -1746,6 +1749,14 @@ server.on(
 
 void loop()
 {
+  if (pendingBatteryCapacityRefresh &&
+      activeSmartShuntRead == SmartShuntReadOperation::Idle &&
+      millis() - pendingBatteryCapacityRefreshMs >= 250)
+  {
+    pendingBatteryCapacityRefresh = false;
+    requestBatteryCapacityRead();
+  }
+
   checkSmartShuntReadTimeout();
 
   if (Update.isRunning())
