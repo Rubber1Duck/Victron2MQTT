@@ -556,6 +556,171 @@ static bool parseHexByte(const char *frame, size_t length, size_t offset, uint8_
   return true;
 }
 
+enum class RawHexDataType
+{
+  Unknown,
+  Un8,
+  Un16,
+  Un24,
+  Un32,
+  Sn16,
+  Sn32,
+  String20,
+  String32
+};
+
+// Register types and widths follow the BMV-7xx HEX tables; unknown IDs stay raw.
+static RawHexDataType rawHexDataTypeForAddress(uint16_t address)
+{
+  if (address >= 0xEEE0 && address <= 0xEEE8)
+    return RawHexDataType::Un8;
+  if ((address >= 0x1000 && address <= 0x1009) ||
+      (address >= 0x0320 && address <= 0x032D) ||
+      (address >= 0x0350 && address <= 0x035D))
+    return RawHexDataType::Un16;
+
+  switch (address)
+  {
+  case 0x0100:
+  case 0x0120:
+  case 0x0150:
+  case 0xEC41:
+    return RawHexDataType::Un32;
+  case 0x0101:
+    return RawHexDataType::Un24;
+  case 0x010A:
+  case 0x010B:
+    return RawHexDataType::String32;
+  case 0x010C:
+    return RawHexDataType::String20;
+  case 0xED8D:
+  case 0xED7D:
+  case 0xED8F:
+  case 0xED8E:
+  case 0x0383:
+  case 0x1034:
+  case 0xEEB8:
+    return RawHexDataType::Sn16;
+  case 0xED8C:
+  case 0xEEFF:
+  case 0x0300:
+  case 0x0301:
+  case 0x0302:
+  case 0x0305:
+  case 0x0306:
+  case 0x0307:
+  case 0x030E:
+  case 0x030F:
+    return RawHexDataType::Sn32;
+  case 0x0303:
+  case 0x0304:
+  case 0x0308:
+  case 0x0309:
+  case 0x030A:
+  case 0x030B:
+  case 0x0310:
+  case 0x0311:
+    return RawHexDataType::Un32;
+  case 0xEEB6:
+  case 0xEEFC:
+  case 0x034D:
+  case 0x034E:
+  case 0x034F:
+  case 0xEEE0:
+  case 0xEEE1:
+  case 0xEEE2:
+  case 0xEEE3:
+  case 0xEEE4:
+  case 0xEEE5:
+  case 0xEEE6:
+  case 0xEEE7:
+  case 0xEEE8:
+  case 0xEEF6:
+  case 0xEEF7:
+  case 0xEEF8:
+  case 0x0FFD:
+  case 0x0090:
+    return RawHexDataType::Un8;
+  case 0x0FFF:
+  case 0x0FFE:
+  case 0xEDEC:
+  case 0x0382:
+  case 0x0331:
+  case 0x0332:
+  case 0x100A:
+  case 0x100B:
+  case 0x0361:
+  case 0x0362:
+  case 0xEEF9:
+  case 0xEEFB:
+  case 0xEEFA:
+  case 0xEEF4:
+    return RawHexDataType::Un16;
+  default:
+    return RawHexDataType::Unknown;
+  }
+}
+
+static const char *rawHexDataTypeName(RawHexDataType type)
+{
+  switch (type)
+  {
+  case RawHexDataType::Un8:
+    return "Un8";
+  case RawHexDataType::Un16:
+    return "Un16";
+  case RawHexDataType::Un24:
+    return "Un24";
+  case RawHexDataType::Un32:
+    return "Un32";
+  case RawHexDataType::Sn16:
+    return "Sn16";
+  case RawHexDataType::Sn32:
+    return "Sn32";
+  case RawHexDataType::String20:
+    return "String20";
+  case RawHexDataType::String32:
+    return "String32";
+  default:
+    return "Unknown";
+  }
+}
+
+static size_t rawHexDataTypeSize(RawHexDataType type)
+{
+  switch (type)
+  {
+  case RawHexDataType::Un8:
+    return 1;
+  case RawHexDataType::Un16:
+  case RawHexDataType::Sn16:
+    return 2;
+  case RawHexDataType::Un24:
+    return 3;
+  case RawHexDataType::Un32:
+  case RawHexDataType::Sn32:
+    return 4;
+  case RawHexDataType::String20:
+    return 20;
+  case RawHexDataType::String32:
+    return 32;
+  default:
+    return 0;
+  }
+}
+
+static void appendRawHexBytes(String &output, const uint8_t *bytes, size_t length)
+{
+  char byteText[4];
+  for (size_t i = 0; i < length; ++i)
+  {
+    if (i > 0)
+      output += ' ';
+    snprintf(byteText, sizeof(byteText), "%02X", bytes[i]);
+    output += byteText;
+  }
+}
+
 static void requestBatteryCapacityRead();
 
 static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
@@ -616,28 +781,110 @@ static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
 
     if (!pendingRawHexWrite)
     {
-      if (length < 14)
+      if ((length - 10) % 2 != 0)
       {
         rawHexStatus = "FEHLER: Unvollständige Leseantwort.";
         activeSmartShuntRead = SmartShuntReadOperation::Idle;
         return;
       }
 
-      uint8_t valueLow;
-      uint8_t valueHigh;
-      if (!parseHexByte(frame, length, 8, valueLow) ||
-          !parseHexByte(frame, length, 10, valueHigh))
+      const size_t valueByteCount = (length - 10) / 2;
+      const RawHexDataType dataType = rawHexDataTypeForAddress(pendingRawHexAddress);
+      const size_t expectedByteCount = rawHexDataTypeSize(dataType);
+      if (dataType != RawHexDataType::Unknown &&
+          ((dataType == RawHexDataType::String20 || dataType == RawHexDataType::String32)
+               ? valueByteCount > expectedByteCount
+               : valueByteCount != expectedByteCount))
       {
-        rawHexStatus = "FEHLER: Ungültiger Wert in der Leseantwort.";
+        char status[128];
+        snprintf(status, sizeof(status),
+                 "FEHLER: Antwortlänge passt nicht zum Datentyp %s (%u statt %u Byte).",
+                 rawHexDataTypeName(dataType), (unsigned)valueByteCount, (unsigned)expectedByteCount);
+        rawHexStatus = status;
         activeSmartShuntRead = SmartShuntReadOperation::Idle;
         return;
       }
 
-      const uint16_t value = (uint16_t)(valueLow | ((uint16_t)valueHigh << 8));
-      char status[96];
-      snprintf(status, sizeof(status), "OK: Adresse 0x%04X gelesen: 0x%04X (%u).",
-               pendingRawHexAddress, value, (unsigned)value);
+      uint8_t valueBytes[32];
+      const size_t storedByteCount = valueByteCount < sizeof(valueBytes) ? valueByteCount : sizeof(valueBytes);
+      for (size_t i = 0; i < storedByteCount; ++i)
+      {
+        if (!parseHexByte(frame, length, 8 + i * 2, valueBytes[i]))
+        {
+          rawHexStatus = "FEHLER: Ungültiger Wert in der Leseantwort.";
+          activeSmartShuntRead = SmartShuntReadOperation::Idle;
+          return;
+        }
+      }
+
+      char status[64];
+      snprintf(status, sizeof(status), "OK: Adresse 0x%04X gelesen", pendingRawHexAddress);
       rawHexStatus = status;
+      if (dataType == RawHexDataType::Unknown)
+      {
+        rawHexStatus += " (unbekannter Datentyp, Rohdaten: ";
+        appendRawHexBytes(rawHexStatus, valueBytes, storedByteCount);
+        if (storedByteCount < valueByteCount)
+          rawHexStatus += "...";
+        rawHexStatus += ").";
+      }
+      else if (dataType == RawHexDataType::String20 || dataType == RawHexDataType::String32)
+      {
+        rawHexStatus += " (";
+        rawHexStatus += rawHexDataTypeName(dataType);
+        rawHexStatus += "): \"";
+        for (size_t i = 0; i < storedByteCount && valueBytes[i] != 0; ++i)
+        {
+          const unsigned char valueByte = valueBytes[i];
+          if (valueByte == '"' || valueByte == '\\')
+            rawHexStatus += '\\';
+          if (isprint(valueByte))
+            rawHexStatus += (char)valueByte;
+          else
+          {
+            char escaped[5];
+            snprintf(escaped, sizeof(escaped), "\\x%02X", valueByte);
+            rawHexStatus += escaped;
+          }
+        }
+        rawHexStatus += "\" (Rohdaten: ";
+        appendRawHexBytes(rawHexStatus, valueBytes, storedByteCount);
+        rawHexStatus += ").";
+      }
+      else
+      {
+        uint32_t rawValue = 0;
+        for (size_t i = 0; i < storedByteCount; ++i)
+          rawValue |= (uint32_t)valueBytes[i] << (8 * i);
+
+        char valueText[32];
+        const bool signedType = dataType == RawHexDataType::Sn16 || dataType == RawHexDataType::Sn32;
+        if (signedType)
+        {
+          const unsigned bitCount = (unsigned)(storedByteCount * 8);
+          int64_t signedValue = rawValue;
+          if (rawValue & ((uint32_t)1 << (bitCount - 1)))
+            signedValue -= (int64_t)1 << bitCount;
+          snprintf(valueText, sizeof(valueText), "%ld", (long)signedValue);
+        }
+        else
+        {
+          snprintf(valueText, sizeof(valueText), "%lu", (unsigned long)rawValue);
+        }
+
+        rawHexStatus += " (";
+        rawHexStatus += rawHexDataTypeName(dataType);
+        rawHexStatus += "): ";
+        rawHexStatus += valueText;
+        rawHexStatus += " (Rohwert 0x";
+        for (size_t i = storedByteCount; i > 0; --i)
+        {
+          char byteText[3];
+          snprintf(byteText, sizeof(byteText), "%02X", valueBytes[i - 1]);
+          rawHexStatus += byteText;
+        }
+        rawHexStatus += ").";
+      }
     }
     else
     {
