@@ -5,11 +5,7 @@ extern void writeLog(const char* format, ...);
 // The name of the record that contains the checksum.
 static constexpr char checksumTagName[] = "CHECKSUM";
 
-/*
- *  rxData
- *  This function is called by the application which passes a byte of serial data
- *  It is unchanged from Victron's example code
- */
+// Pass each received byte through the VE.Direct text/HEX parser.
 void VeDirectFrameHandler::rxData(uint8_t inbyte)
 {
 	//Serial.write(inbyte);
@@ -18,6 +14,9 @@ void VeDirectFrameHandler::rxData(uint8_t inbyte)
 	{
 		mState = RECORD_HEX;
 		resetRawFrame();
+		hexFrameLength = 0;
+		hexFrameOverflow = false;
+		hexFrame[hexFrameLength++] = ':';
 	}
 	if (mState != RECORD_HEX)
 	{
@@ -114,9 +113,8 @@ void VeDirectFrameHandler::rxData(uint8_t inbyte)
 		break;
 	}
 	case RECORD_HEX:
-		if (hexRxEvent(inbyte))
+		if (hexRxEvent(rawByte))
 		{
-			//hexFrameCallback();
 			mChecksum = 0;
 			mState = IDLE;
 			resetRawFrame();
@@ -218,12 +216,33 @@ void VeDirectFrameHandler::frameEndEvent(bool valid, uint8_t receivedChecksum, u
 
 bool VeDirectFrameHandler::hexRxEvent(uint8_t inbyte)
 {
-	return inbyte == '\n';
+	if (inbyte == '\n')
+	{
+		if (!hexFrameOverflow)
+			hexFrameCallback(hexFrame, hexFrameLength);
+		hexFrameLength = 0;
+		hexFrameOverflow = false;
+		return true;
+	}
+
+	if (inbyte == '\r')
+		return false;
+
+	if (hexFrameLength < sizeof(hexFrame))
+		hexFrame[hexFrameLength++] = (char)inbyte;
+	else
+		hexFrameOverflow = true;
+	return false;
 }
 
 void VeDirectFrameHandler::callback(std::function<void()> func) // callback function when finnish request
 {
 	requestCallback = func;
+}
+
+void VeDirectFrameHandler::setHexFrameCallback(std::function<void(const char *, size_t)> func)
+{
+	hexFrameCallback = func;
 }
 
 void VeDirectFrameHandler::logChecksumFailure(uint8_t receivedChecksum, uint8_t calculatedChecksum, uint8_t checksumTotal)

@@ -4,6 +4,7 @@
 #define VICTRON_BAUD 19200   // baud rate for modbus
 #define MYPORT_TX 12
 #define MYPORT_RX 13
+#define MYPORT_VE_TX MYPORT_TX
 #define LED_PIN 02 //D4 with the LED on Wemos D1 Mini
 #define TEMPSENS_PIN 04 // DS18B20 Pin
 #define TIME_INTERVAL 2500 // Time interval among sensor readings [milliseconds]

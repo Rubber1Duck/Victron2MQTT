@@ -1,5 +1,7 @@
 # Victron2MQTT [![GitHub release](https://img.shields.io/github/release/softwarecrash/Victron2MQTT?include_prereleases=&sort=semver&color=blue)](https://github.com/softwarecrash/Victron2MQTT/releases/latest) [![Discord](https://img.shields.io/discord/1007020337482973254?logo=discord&label=Discord)](https://discord.gg/7gTJk22JDE)
 
+> Vielen Dank an [softwarecrash](https://github.com/softwarecrash/Victron2MQTT) für die großartige Arbeit am ursprünglichen Projekt, auf dem dieser Fork aufbaut.
+
 Little Program for ESP82XX to get the Victron data to web and MQTT
 
 # Features:
@@ -10,6 +12,7 @@ Little Program for ESP82XX to get the Victron data to web and MQTT
 - firmware update over webinterface
 - [Remote Control](https://github.com/softwarecrash/Victron2MQTT/wiki/Remote-Control)
 - [Homeassistant Discovery](https://github.com/softwarecrash/Victron2MQTT/wiki/HomeAssistant-integration)
+- Set the SmartShunt state of charge by publishing a percentage (0–100) to `<mqttTopic>/SetSOCAbsolut`, for example `30%`. Adjust it relative to its precise HEX-protocol SOC by publishing a signed percentage-point value to `<mqttTopic>/SetSOCRELATIV`, for example `-0.25` or `+0.10`. The resulting SOC must remain within 0–100%. The configured battery capacity in Ah is read from HEX register `0x1000` and published retained to `<mqttTopic>/batterie_capacity` at startup and once per day. These commands use the existing VE.Direct RX connection on ESP8266 GPIO12, which is also used for Remote Control; no additional wire is needed. Other device types ignore these commands.
 
 **Main screen:**
 

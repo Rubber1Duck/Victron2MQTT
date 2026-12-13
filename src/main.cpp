@@ -284,6 +284,321 @@ static bool isKnownEspDataKey(const char *key)
   return strncmp(key, "DS18B20_", 8) == 0;
 }
 
+static bool isSmartShuntConnected()
+{
+  static const uint16_t smartShuntProductIds[] = {
+      0xA389, 0xA38A, 0xA38B, 0xC030, 0xC038};
+
+  for (size_t i = 0; i < myve.veEnd; i++)
+  {
+    if (strcmp(myve.veName[i], "PID") != 0)
+      continue;
+
+    const uint16_t productId = (uint16_t)strtol(myve.veValue[i], nullptr, 16);
+    for (size_t j = 0; j < sizeof(smartShuntProductIds) / sizeof(smartShuntProductIds[0]); j++)
+    {
+      if (productId == smartShuntProductIds[j])
+        return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+static bool parseSOCCommand(String payload, uint16_t &socHundredths)
+{
+  payload.trim();
+  if (payload.endsWith("%"))
+  {
+    payload.remove(payload.length() - 1);
+    payload.trim();
+  }
+
+  char *end = nullptr;
+  const double soc = strtod(payload.c_str(), &end);
+  if (end == payload.c_str() || *end != '\0' || !(soc >= 0.0 && soc <= 100.0))
+    return false;
+
+  socHundredths = (uint16_t)(soc * 100.0 + 0.5);
+  return true;
+}
+
+static bool parseSOCAdjustment(String payload, int32_t &adjustmentHundredths)
+{
+  payload.trim();
+  if (payload.endsWith("%"))
+  {
+    payload.remove(payload.length() - 1);
+    payload.trim();
+  }
+
+  char *end = nullptr;
+  const double adjustment = strtod(payload.c_str(), &end);
+  if (end == payload.c_str() || *end != '\0' || !(adjustment >= -100.0 && adjustment <= 100.0))
+    return false;
+
+  const double scaledAdjustment = adjustment * 100.0;
+  adjustmentHundredths = (int32_t)(scaledAdjustment >= 0.0 ? scaledAdjustment + 0.5 : scaledAdjustment - 0.5);
+  return true;
+}
+
+enum class SmartShuntReadOperation : uint8_t
+{
+  Idle,
+  RelativeSOC,
+  BatteryCapacity
+};
+
+static SmartShuntReadOperation activeSmartShuntRead = SmartShuntReadOperation::Idle;
+static int32_t pendingSOCAdjustmentHundredths = 0;
+static uint32_t smartShuntReadStartedMs = 0;
+static bool batteryCapacityAttemptedThisBoot = false;
+static bool batteryCapacityPublishedThisBoot = false;
+static uint32_t lastBatteryCapacityAttemptMs = 0;
+static uint32_t lastBatteryCapacityPublishMs = 0;
+static constexpr uint32_t SMARTSHUNT_READ_TIMEOUT_MS = 2000;
+static constexpr uint32_t BATTERY_CAPACITY_REFRESH_INTERVAL_MS = 24UL * 60UL * 60UL * 1000UL;
+static constexpr uint32_t BATTERY_CAPACITY_RETRY_INTERVAL_MS = 60UL * 1000UL;
+
+static void writeVeHexByte(uint8_t value)
+{
+  static const char hexDigits[] = "0123456789ABCDEF";
+  veSerial.write(hexDigits[value >> 4]);
+  veSerial.write(hexDigits[value & 0x0F]);
+}
+
+static void sendVeHexCommand(uint8_t command, const uint8_t *data, size_t dataLength)
+{
+  uint8_t checksum = (uint8_t)(0x55 - command);
+  for (size_t i = 0; i < dataLength; i++)
+    checksum -= data[i];
+
+  // GPIO12 is shared with Remote Control; UART needs a high idle level before its start bit.
+  digitalWrite(MYPORT_TX, HIGH);
+  delayMicroseconds((1000000UL + VICTRON_BAUD - 1) / VICTRON_BAUD);
+
+  veSerial.write(':');
+  veSerial.write((uint8_t)('0' + command));
+  for (size_t i = 0; i < dataLength; i++)
+    writeVeHexByte(data[i]);
+  writeVeHexByte(checksum);
+  veSerial.write('\n');
+  veSerial.flush();
+  digitalWrite(MYPORT_TX, remoteControlState);
+}
+
+static void sendSOCToSmartShunt(uint16_t socHundredths)
+{
+  if (activeSmartShuntRead != SmartShuntReadOperation::Idle)
+  {
+    activeSmartShuntRead = SmartShuntReadOperation::Idle;
+    writeLog("[SmartShunt] pending HEX read canceled by absolute SOC update");
+  }
+
+  const uint8_t data[] = {
+      0xFF,
+      0x0F,
+      0x00,
+      (uint8_t)(socHundredths & 0xFF),
+      (uint8_t)(socHundredths >> 8)};
+  sendVeHexCommand(0x08, data, sizeof(data));
+
+  writeLog("[SmartShunt] setSOC command sent: %u.%02u%%",
+           (unsigned)(socHundredths / 100),
+           (unsigned)(socHundredths % 100));
+}
+
+static bool parseHexByte(const char *frame, size_t length, size_t offset, uint8_t &value)
+{
+  if (offset + 2 > length)
+    return false;
+
+  const auto hexValue = [](char c) -> int
+  {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+    return -1;
+  };
+
+  const int high = hexValue(frame[offset]);
+  const int low = hexValue(frame[offset + 1]);
+  if (high < 0 || low < 0)
+    return false;
+
+  value = (uint8_t)((high << 4) | low);
+  return true;
+}
+
+static void handleSmartShuntReadHexFrame(const char *frame, size_t length)
+{
+  if (activeSmartShuntRead == SmartShuntReadOperation::Idle || length < 8 ||
+      frame[0] != ':' || frame[1] != '7')
+    return;
+
+  uint8_t addressLow;
+  uint8_t addressHigh;
+  uint8_t flags;
+  if (!parseHexByte(frame, length, 2, addressLow) ||
+      !parseHexByte(frame, length, 4, addressHigh) ||
+      !parseHexByte(frame, length, 6, flags))
+    return;
+
+  const bool isSOCResponse = activeSmartShuntRead == SmartShuntReadOperation::RelativeSOC &&
+                             addressLow == 0xFF && addressHigh == 0x0F;
+  const bool isCapacityResponse = activeSmartShuntRead == SmartShuntReadOperation::BatteryCapacity &&
+                                  addressLow == 0x00 && addressHigh == 0x10;
+  if (!isSOCResponse && !isCapacityResponse)
+    return;
+
+  if (flags != 0)
+  {
+    activeSmartShuntRead = SmartShuntReadOperation::Idle;
+    if (isSOCResponse)
+      writeLog("[MQTT] SetSOCRELATIV rejected: SmartShunt HEX read returned flags 0x%02X", flags);
+    else
+      writeLog("[MQTT] batterie_capacity HEX read failed: SmartShunt returned flags 0x%02X", flags);
+    return;
+  }
+
+  if (length != 14)
+    return;
+
+  uint8_t valueLow;
+  uint8_t valueHigh;
+  uint8_t receivedChecksum;
+  if (!parseHexByte(frame, length, 8, valueLow) ||
+      !parseHexByte(frame, length, 10, valueHigh) ||
+      !parseHexByte(frame, length, 12, receivedChecksum))
+    return;
+
+  const uint8_t expectedChecksum = (uint8_t)(0x55 - 0x07 - addressLow - addressHigh - flags - valueLow - valueHigh);
+  if (receivedChecksum != expectedChecksum)
+  {
+    activeSmartShuntRead = SmartShuntReadOperation::Idle;
+    if (isSOCResponse)
+      writeLog("[MQTT] SetSOCRELATIV rejected: invalid SmartShunt SOC HEX checksum");
+    else
+      writeLog("[MQTT] batterie_capacity HEX read failed: invalid checksum");
+    return;
+  }
+
+  const uint16_t value = (uint16_t)(valueLow | ((uint16_t)valueHigh << 8));
+  activeSmartShuntRead = SmartShuntReadOperation::Idle;
+  if (isSOCResponse)
+  {
+    if (value > 10000)
+    {
+      writeLog("[MQTT] SetSOCRELATIV rejected: SmartShunt SOC HEX value out of range");
+      return;
+    }
+
+    const int32_t adjustedSOC = (int32_t)value + pendingSOCAdjustmentHundredths;
+    if (adjustedSOC < 0 || adjustedSOC > 10000)
+    {
+      writeLog("[MQTT] SetSOCRELATIV rejected: resulting SOC would be outside 0..100%%");
+      return;
+    }
+
+    const int32_t adjustment = pendingSOCAdjustmentHundredths;
+    sendSOCToSmartShunt((uint16_t)adjustedSOC);
+    writeLog("[MQTT] SetSOCRELATIV applied: current=%u.%02u%% adjustment=%ld hundredths result=%ld.%02ld%%",
+             (unsigned)(value / 100),
+             (unsigned)(value % 100),
+             (long)adjustment,
+             (long)(adjustedSOC / 100),
+             (long)(adjustedSOC % 100));
+    mqtttimer = 0;
+    return;
+  }
+
+  if (value < 1 || value > 9999)
+  {
+    writeLog("[MQTT] batterie_capacity HEX read failed: value out of range");
+    return;
+  }
+
+  if (!mqttclient.connected())
+  {
+    writeLog("[MQTT] batterie_capacity read succeeded but MQTT is disconnected");
+    return;
+  }
+
+  const String capacityTopic = buildTopicPath(topic, "batterie_capacity");
+  const String capacityPayload = String(value);
+  if (!mqttclient.publish(capacityTopic.c_str(), capacityPayload.c_str(), true))
+  {
+    writeLog("[MQTT] failed to publish retained batterie_capacity");
+    return;
+  }
+
+  batteryCapacityPublishedThisBoot = true;
+  lastBatteryCapacityPublishMs = millis();
+  writeLog("[MQTT] retained batterie_capacity published: %u Ah", (unsigned)value);
+}
+
+static void requestRelativeSOCAdjustment(int32_t adjustmentHundredths)
+{
+  if (activeSmartShuntRead != SmartShuntReadOperation::Idle)
+  {
+    writeLog("[MQTT] SetSOCRELATIV ignored: another SmartShunt HEX read is in progress");
+    return;
+  }
+
+  const uint8_t readSOCRequest[] = {0xFF, 0x0F, 0x00};
+  pendingSOCAdjustmentHundredths = adjustmentHundredths;
+  smartShuntReadStartedMs = millis();
+  activeSmartShuntRead = SmartShuntReadOperation::RelativeSOC;
+  sendVeHexCommand(0x07, readSOCRequest, sizeof(readSOCRequest));
+  writeLog("[MQTT] SetSOCRELATIV read request sent: adjustment=%ld hundredths",
+           (long)adjustmentHundredths);
+}
+
+static void requestBatteryCapacityRead()
+{
+  if (activeSmartShuntRead != SmartShuntReadOperation::Idle)
+    return;
+
+  const uint8_t readCapacityRequest[] = {0x00, 0x10, 0x00};
+  activeSmartShuntRead = SmartShuntReadOperation::BatteryCapacity;
+  smartShuntReadStartedMs = millis();
+  batteryCapacityAttemptedThisBoot = true;
+  lastBatteryCapacityAttemptMs = smartShuntReadStartedMs;
+  sendVeHexCommand(0x07, readCapacityRequest, sizeof(readCapacityRequest));
+  writeLog("[MQTT] batterie_capacity HEX read request sent");
+}
+
+static void updateBatteryCapacityReadSchedule()
+{
+  if (!mqttclient.connected() || !isSmartShuntConnected() ||
+      activeSmartShuntRead != SmartShuntReadOperation::Idle)
+    return;
+
+  const uint32_t now = millis();
+  const bool refreshDue = !batteryCapacityPublishedThisBoot ||
+                          now - lastBatteryCapacityPublishMs >= BATTERY_CAPACITY_REFRESH_INTERVAL_MS;
+  const bool retryReady = !batteryCapacityAttemptedThisBoot ||
+                          now - lastBatteryCapacityAttemptMs >= BATTERY_CAPACITY_RETRY_INTERVAL_MS;
+  if (refreshDue && retryReady)
+    requestBatteryCapacityRead();
+}
+
+static void checkSmartShuntReadTimeout()
+{
+  if (activeSmartShuntRead != SmartShuntReadOperation::Idle &&
+      millis() - smartShuntReadStartedMs >= SMARTSHUNT_READ_TIMEOUT_MS)
+  {
+    if (activeSmartShuntRead == SmartShuntReadOperation::RelativeSOC)
+      writeLog("[MQTT] SetSOCRELATIV timed out waiting for SmartShunt SOC HEX response");
+    else
+      writeLog("[MQTT] batterie_capacity HEX read timed out");
+    activeSmartShuntRead = SmartShuntReadOperation::Idle;
+  }
+}
+
 static void pruneUnknownMqttKeys()
 {
   bool removed = true;
@@ -712,10 +1027,12 @@ void setup()
 
   haAutoDiscTrigger = _settings.get.haDiscovery();
   WiFi.persistent(true); // fix wifi save bug
-  veSerial.begin(VICTRON_BAUD, SWSERIAL_8N1, MYPORT_RX, -1, false, VE_RX_BUFFER, VE_ISR_BUFFER);
+  veSerial.begin(VICTRON_BAUD, SWSERIAL_8N1, MYPORT_RX, MYPORT_VE_TX, false, VE_RX_BUFFER, VE_ISR_BUFFER);
+  digitalWrite(MYPORT_TX, remoteControlState);
   veSerial.flush();
   veSerial.enableRxGPIOPullUp(false);
   myve.callback(queueVeDataProcessing);
+  myve.setHexFrameCallback(handleSmartShuntReadHexFrame);
 
   String clientIdName = sanitizeMqttSegment(_settings.get.deviceName());
   if (clientIdName.length() == 0)
@@ -870,6 +1187,31 @@ void setup()
       remoteControl((message == "1") ? true:false);
     }    
         request->send(200, "text/plain", "message received"); });
+
+    server.on("/setsoc", HTTP_POST, [](AsyncWebServerRequest *request)
+              {
+      if (!checkAuth(request)) return;
+      if (!isSmartShuntConnected())
+      {
+        request->send(400, "text/plain", "SOC setzen wird nur von einem verbundenen SmartShunt unterstützt.");
+        return;
+      }
+      if (!request->hasParam("soc", true))
+      {
+        request->send(400, "text/plain", "Bitte einen SOC-Wert zwischen 0 und 100 eingeben.");
+        return;
+      }
+
+      uint16_t socHundredths;
+      if (!parseSOCCommand(request->getParam("soc", true)->value(), socHundredths))
+      {
+        request->send(400, "text/plain", "Ungültiger SOC-Wert. Erlaubt sind Werte von 0 bis 100.");
+        return;
+      }
+
+      sendSOCToSmartShunt(socHundredths);
+      mqtttimer = 0;
+      request->send(200, "text/plain", "SOC wurde an den SmartShunt gesendet."); });
 
     server.on("/settings", HTTP_GET, [](AsyncWebServerRequest *request)
               {
@@ -1120,6 +1462,8 @@ server.on(
 
 void loop()
 {
+  checkSmartShuntReadTimeout();
+
   if (Update.isRunning())
   {
     workerCanRun = false;
@@ -1145,6 +1489,7 @@ void loop()
           sendtoMQTT(); // Update data to MQTT server if we should
           mqtttimer = millis();
         }
+        updateBatteryCapacityReadSchedule();
       }
       notificationLED(); // notification LED routine
       checkWiFiAndMaybeReboot();
@@ -1315,10 +1660,14 @@ bool connectMQTT()
     {
       const String ipTopic = buildTopicPath(topic, "IP");
       const String remoteTopic = buildTopicPath(topic, "Remote_Control");
+      const String setSOCTopic = buildTopicPath(topic, "SetSOCAbsolut");
+      const String setSOCRelativeTopic = buildTopicPath(topic, "SetSOCRELATIV");
       const String ipPayload = WiFi.localIP().toString();
       mqttclient.publish(ipTopic.c_str(), ipPayload.c_str(), true);
       mqttclient.publish(aliveTopic.c_str(), "true", true); // LWT online message must be retained!
       mqttclient.subscribe(remoteTopic.c_str());
+      mqttclient.subscribe(setSOCTopic.c_str());
+      mqttclient.subscribe(setSOCRelativeTopic.c_str());
 
       const char *triggerPath = _settings.get.mqttTriggerPath();
       if (strlen(triggerPath) > 0)
@@ -1430,6 +1779,45 @@ void mqttCallback(char *top, byte *payload, unsigned int length) // Need rework
   {
     writeLog("MQTT Data Trigger Firered Up");
     mqtttimer = 0;
+  }
+
+  const String setSOCTopic = buildTopicPath(topic, "SetSOCAbsolut");
+  if (strcmp(top, setSOCTopic.c_str()) == 0)
+  {
+    if (!isSmartShuntConnected())
+    {
+      writeLog("[MQTT] SetSOCAbsolut ignored: connected device is not a SmartShunt");
+      return;
+    }
+
+    uint16_t socHundredths;
+    if (!parseSOCCommand(messageTemp, socHundredths))
+    {
+      writeLog("[MQTT] invalid SetSOCAbsolut value '%s' (expected 0..100%%)", messageTemp.c_str());
+      return;
+    }
+
+    sendSOCToSmartShunt(socHundredths);
+    mqtttimer = 0;
+  }
+
+  const String setSOCRelativeTopic = buildTopicPath(topic, "SetSOCRELATIV");
+  if (strcmp(top, setSOCRelativeTopic.c_str()) == 0)
+  {
+    if (!isSmartShuntConnected())
+    {
+      writeLog("[MQTT] SetSOCRELATIV ignored: connected device is not a SmartShunt");
+      return;
+    }
+
+    int32_t adjustmentHundredths;
+    if (!parseSOCAdjustment(messageTemp, adjustmentHundredths))
+    {
+      writeLog("[MQTT] invalid SetSOCRELATIV value '%s' (expected -100..100%%)", messageTemp.c_str());
+      return;
+    }
+
+    requestRelativeSOCAdjustment(adjustmentHundredths);
   }
 
   const String remoteTopic = buildTopicPath(topic, "Remote_Control");

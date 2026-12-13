@@ -18,6 +18,18 @@
     </div>
 </div>
 
+<div class="row gx-0 mb-2 bg-light rounded bg-opacity-50 px-2 py-2">
+    <form id="socForm" class="w-100">
+        <label for="socInput" class="form-label">SOC des SmartShunt setzen (%)</label>
+        <div class="input-group">
+            <input id="socInput" name="soc" class="form-control" type="number" min="0" max="100" step="0.01"
+                placeholder="0-100" required>
+            <button id="socSubmit" class="btn btn-primary" type="submit">SOC setzen</button>
+        </div>
+        <div id="socFeedback" class="form-text" role="status" aria-live="polite"></div>
+    </form>
+</div>
+
 <div class="dR row gx-0 mb-2 bg-light rounded bg-opacity-50 px-2">
     <div class="col">Battery: </div>
     <div class="col dF">
@@ -71,6 +83,7 @@
 $( document ).ready(function() {
     initWebSocket();
     initButton();
+    initSOCForm();
 });
     function initWebSocket() {
         console.log('Trying to open a WebSocket connection...');
@@ -261,6 +274,39 @@ function onMessage(event) {
 
     function initButton() {
         document.getElementById('remotecontrol').addEventListener('click', remoteControlSend);
+    }
+    function initSOCForm() {
+        var form = document.getElementById('socForm');
+        var input = document.getElementById('socInput');
+        var button = document.getElementById('socSubmit');
+        var feedback = document.getElementById('socFeedback');
+
+        form.addEventListener('submit', function(event) {
+            event.preventDefault();
+            if (!input.reportValidity()) return;
+
+            var value = input.value;
+            if (!window.confirm('SOC auf ' + value + ' % setzen? Diese Änderung kann den SmartShunt beeinflussen. Fortfahren?')) return;
+
+            button.disabled = true;
+            feedback.textContent = 'SOC wird gesetzt …';
+            fetch('/setsoc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                body: new URLSearchParams({ soc: value })
+            }).then(function(response) {
+                return response.text().then(function(message) {
+                    if (!response.ok) throw new Error(message);
+                    return message;
+                });
+            }).then(function(message) {
+                feedback.textContent = message;
+            }).catch(function(error) {
+                feedback.textContent = error.message || 'SOC konnte nicht gesetzt werden.';
+            }).finally(function() {
+                button.disabled = false;
+            });
+        });
     }
     function remoteControlSend() {
         let switchVal;

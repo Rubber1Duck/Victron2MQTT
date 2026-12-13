@@ -24,7 +24,9 @@ public:
     void rxData(uint8_t inbyte);                       // byte of serial data to be passed by the application
     //void addHexCallback(hexFrameCallback, void *);          // add function called back when hex frame is ready (sync or async)
     void callback(std::function<void()> func);         // callback function
+    void setHexFrameCallback(std::function<void(const char *, size_t)> func);
     std::function<void()> requestCallback;
+    std::function<void(const char *, size_t)> hexFrameCallback = [](const char *, size_t) {};
 /*
 	constexpr VeDirectFrameHandler() = default;
 	void rxData(uint8_t inbyte);                // byte of serial data to be passed by the application
@@ -64,6 +66,9 @@ private:
 
 	char mName[nameLen] = { };                  // buffer for the field name
 	char mValue[valueLen] = { };                // buffer for the field value
+	char hexFrame[64] = { };
+	size_t hexFrameLength = 0;
+	bool hexFrameOverflow = false;
 	char tempName[frameLen][nameLen] = { };     // private buffer for received names
 	char tempValue[frameLen][valueLen] = { };   // private buffer for received values
 	uint8_t rawFrame[rawFrameLen] = { };        // raw bytes used for CRC diagnostics
